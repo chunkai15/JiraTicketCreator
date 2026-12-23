@@ -23,7 +23,8 @@ import {
   Info,
   ExternalLink,
   Copy,
-  Check
+  Check,
+  X
 } from 'lucide-react';
 
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
@@ -51,18 +52,50 @@ const JIRA_PROJECT_OPTIONS = [
   { key: 'AIT', label: 'Core AI' }
 ];
 
-const extractConfluenceFolderId = (value = '') => {
+const DEFAULT_CONFLUENCE_SPACES = [
+  { id: 65552, key: 'EV', name: 'Everfit' },
+  { id: 1928855892, key: 'Marketplac', name: 'Marketplace' }
+];
+
+const mergeSpacesWithDefaults = (fetchedSpaces = []) => {
+  const combined = [...DEFAULT_CONFLUENCE_SPACES];
+  fetchedSpaces.forEach(space => {
+    const existingIndex = combined.findIndex(
+      s => s.key === space.key || (s.id && space.id && String(s.id) === String(space.id))
+    );
+    if (existingIndex >= 0) {
+      combined[existingIndex] = { ...combined[existingIndex], ...space };
+    } else {
+      combined.push(space);
+    }
+  });
+  return combined;
+};
+
+const extractConfluenceSource = (value = '') => {
   const trimmed = value.trim();
-  if (!trimmed) return '';
+  if (!trimmed) return { id: '', type: 'auto' };
 
   const folderMatch = trimmed.match(/\/folder\/(\d+)/);
   if (folderMatch) {
-    return folderMatch[1];
+    return { id: folderMatch[1], type: 'folder' };
+  }
+
+  const pagePathMatch = trimmed.match(/\/pages\/(\d+)/);
+  if (pagePathMatch) {
+    return { id: pagePathMatch[1], type: 'page' };
+  }
+
+  const pageQueryMatch = trimmed.match(/[?&]pageId=(\d+)/);
+  if (pageQueryMatch) {
+    return { id: pageQueryMatch[1], type: 'page' };
   }
 
   const idMatch = trimmed.match(/^\d+$/);
-  return idMatch ? idMatch[0] : '';
+  return idMatch ? { id: idMatch[0], type: 'auto' } : { id: '', type: 'auto' };
 };
+
+const extractConfluenceFolderId = (value = '') => extractConfluenceSource(value).id;
 
 const Settings = () => {
   const { toast } = useToast();
@@ -82,12 +115,16 @@ const Settings = () => {
     confluence: null
   });
   const [copiedField, setCopiedField] = useState(null);
-  const [confluenceSpaces, setConfluenceSpaces] = useState([]);
+  const [confluenceSpaces, setConfluenceSpaces] = useState(DEFAULT_CONFLUENCE_SPACES);
   const [loadingSpaces, setLoadingSpaces] = useState(false);
   const [folderChildren, setFolderChildren] = useState([]);
   const [loadingFolderChildren, setLoadingFolderChildren] = useState(false);
+  const [spacePages, setSpacePages] = useState([]);
+  const [loadingSpacePages, setLoadingSpacePages] = useState(false);
+  const [parentSourceMode, setParentSourceMode] = useState('folder');
   const spacesRequestRef = useRef({ inFlight: false, signature: '' });
   const folderRequestRef = useRef({ inFlight: false, signature: '' });
+  const spacePagesRequestRef = useRef({ inFlight: false, signature: '' });
 
   // Form states
   const [jiraConfig, setJiraConfig] = useState({
@@ -102,7 +139,9 @@ const Settings = () => {
     url: 'https://everfit.atlassian.net/wiki',
     email: '',
     token: '',
-    spaceKey: '',
+    spaceKey: 'EV',
+    spaceKeys: ['EV', 'Marketplac'],
+    spaceConfigs: {},
     folderSource: '',
     folderId: '',
     parentPageId: ''
@@ -167,7 +206,20 @@ const Settings = () => {
       // Load Confluence config (prioritize saved config over defaults)
       const savedConfluenceConfig = ConfigService.loadConfluenceConfig();
       if (savedConfluenceConfig) {
-        setConfluenceConfig(savedConfluenceConfig);
+        setConfluenceConfig(prev => ({
+          ...prev,
+          ...savedConfluenceConfig,
+          spaceKey: savedConfluenceConfig.spaceKey || 'EV',
+          spaceKeys: Array.isArray(savedConfluenceConfig.spaceKeys) && savedConfluenceConfig.spaceKeys.length > 0
+            ? savedConfluenceConfig.spaceKeys
+            : ['EV', 'Marketplac'],
+          spaceConfigs: savedConfluenceConfig.spaceConfigs || {}
+        }));
+        setParentSourceMode(
+          extractConfluenceFolderId(savedConfluenceConfig.folderSource || savedConfluenceConfig.folderId || '')
+            ? 'folder'
+            : 'space'
+        );
       } else {
         // Keep default values already set in state
         console.log('🔧 Using default Confluence URL: https://everfit.atlassian.net/wiki');
@@ -230,14 +282,67 @@ const Settings = () => {
   const handleConfluenceConfigChange = (field, value) => {
     if (field === 'folderSource') {
       setFolderChildren([]);
+      if (extractConfluenceFolderId(value)) {
+        setParentSourceMode('folder');
+      }
+    }
+
+    if (field === 'spaceKey') {
+      setFolderChildren([]);
+      setSpacePages([]);
+      folderRequestRef.current = { inFlight: false, signature: '' };
+      spacePagesRequestRef.current = { inFlight: false, signature: '' };
     }
 
     setConfluenceConfig(prev => {
       const nextConfig = { ...prev, [field]: value };
 
-      if (field === 'folderSource') {
+      if (field === 'spaceKey') {
+        const nextSpaceConfigs = { ...(prev.spaceConfigs || {}) };
+        if (prev.spaceKey) {
+          nextSpaceConfigs[prev.spaceKey] = {
+            ...(nextSpaceConfigs[prev.spaceKey] || {}),
+            folderSource: prev.folderSource || '',
+            folderId: prev.folderId || '',
+            parentPageId: prev.parentPageId || ''
+          };
+        }
+
+        const existingKeys = Array.isArray(prev.spaceKeys) ? prev.spaceKeys : ['EV', 'Marketplac'];
+        nextConfig.spaceKeys = value && !existingKeys.includes(value)
+          ? [...existingKeys, value]
+          : existingKeys;
+        nextConfig.spaceConfigs = nextSpaceConfigs;
+
+        const targetProfile = nextSpaceConfigs[value] || {};
+        nextConfig.folderSource = targetProfile.folderSource || '';
+        nextConfig.folderId = targetProfile.folderId || extractConfluenceFolderId(targetProfile.folderSource || '');
+        nextConfig.parentPageId = targetProfile.parentPageId || '';
+        setParentSourceMode(nextConfig.folderId ? 'folder' : 'space');
+      } else if (field === 'folderSource') {
         nextConfig.folderId = extractConfluenceFolderId(value);
         nextConfig.parentPageId = '';
+        if (nextConfig.spaceKey) {
+          nextConfig.spaceConfigs = {
+            ...(prev.spaceConfigs || {}),
+            [nextConfig.spaceKey]: {
+              ...(prev.spaceConfigs?.[nextConfig.spaceKey] || {}),
+              folderSource: value,
+              folderId: nextConfig.folderId,
+              parentPageId: ''
+            }
+          };
+        }
+      } else if (field === 'parentPageId' && nextConfig.spaceKey) {
+        nextConfig.spaceConfigs = {
+          ...(prev.spaceConfigs || {}),
+          [nextConfig.spaceKey]: {
+            ...(prev.spaceConfigs?.[nextConfig.spaceKey] || {}),
+            folderSource: prev.folderSource || '',
+            folderId: prev.folderId || '',
+            parentPageId: value
+          }
+        };
       }
 
       return nextConfig;
@@ -249,16 +354,132 @@ const Settings = () => {
     }
   };
 
+  const removeConfluenceSpaceKey = (keyToRemove) => {
+    setConfluenceConfig(prev => {
+      const currentKeys = Array.isArray(prev.spaceKeys) ? prev.spaceKeys : [];
+      if (currentKeys.length <= 1) {
+        return prev;
+      }
+
+      const nextKeys = currentKeys.filter(k => k !== keyToRemove);
+      const nextSpaceConfigs = { ...(prev.spaceConfigs || {}) };
+      if (prev.spaceKey) {
+        nextSpaceConfigs[prev.spaceKey] = {
+          ...(nextSpaceConfigs[prev.spaceKey] || {}),
+          folderSource: prev.folderSource || '',
+          folderId: prev.folderId || '',
+          parentPageId: prev.parentPageId || ''
+        };
+      }
+
+      if (prev.spaceKey !== keyToRemove) {
+        return {
+          ...prev,
+          spaceKeys: nextKeys,
+          spaceConfigs: nextSpaceConfigs
+        };
+      }
+
+      const nextActiveKey = nextKeys[0] || '';
+      const nextProfile = nextSpaceConfigs[nextActiveKey] || {};
+      const nextFolderId = nextProfile.folderId || extractConfluenceFolderId(nextProfile.folderSource || '');
+      setFolderChildren([]);
+      setSpacePages([]);
+      folderRequestRef.current = { inFlight: false, signature: '' };
+      spacePagesRequestRef.current = { inFlight: false, signature: '' };
+      setParentSourceMode(nextFolderId ? 'folder' : 'space');
+
+      return {
+        ...prev,
+        spaceKey: nextActiveKey,
+        spaceKeys: nextKeys,
+        spaceConfigs: nextSpaceConfigs,
+        folderSource: nextProfile.folderSource || '',
+        folderId: nextFolderId,
+        parentPageId: nextProfile.parentPageId || ''
+      };
+    });
+    setHasUnsavedChanges(true);
+  };
+
+  const loadSpacePages = async (config = confluenceConfig, options = {}) => {
+    const { force = false, showToast = true } = options;
+    const spaceKey = config.spaceKey;
+    const matchedSpace = confluenceSpaces.find(s => s.key === spaceKey);
+    const requestSignature = `${config.url}|${config.email}|${spaceKey}`;
+
+    if (!config.url || !config.email || !config.token || !spaceKey) {
+      if (showToast) {
+        toast.error({
+          title: 'Missing Space Configuration',
+          description: 'Please enter Confluence credentials and select a Space Key first.'
+        });
+      }
+      return;
+    }
+
+    if (!force && spacePagesRequestRef.current.inFlight && spacePagesRequestRef.current.signature === requestSignature) {
+      return;
+    }
+
+    if (!force && spacePagesRequestRef.current.signature === requestSignature && spacePages.length > 0) {
+      return;
+    }
+
+    spacePagesRequestRef.current = { inFlight: true, signature: requestSignature };
+    setLoadingSpacePages(true);
+
+    try {
+      const confluenceService = new ConfluenceService(config);
+      const result = await confluenceService.getSpacePages(spaceKey, matchedSpace?.id || null, 100);
+
+      if (result.success) {
+        const items = result.data.items || [];
+        setSpacePages(items);
+        if (force) {
+          setParentSourceMode('space');
+        }
+        if (showToast) {
+          toast.success({
+            title: 'Space Pages Loaded',
+            description: `Found ${items.length} page(s) in space ${spaceKey}`
+          });
+        }
+      } else {
+        setSpacePages([]);
+        if (showToast) {
+          toast.error({
+            title: 'Failed to Load Space Pages',
+            description: result.error || 'Could not fetch pages for this space'
+          });
+        }
+      }
+    } catch (error) {
+      setSpacePages([]);
+      if (showToast) {
+        toast.error({
+          title: 'Space Pages Load Error',
+          description: error.message || 'An error occurred while loading space pages'
+        });
+      }
+    } finally {
+      spacePagesRequestRef.current = { ...spacePagesRequestRef.current, inFlight: false };
+      setLoadingSpacePages(false);
+    }
+  };
+
   const loadFolderChildren = async (config = confluenceConfig, folderIdOverride = '', options = {}) => {
     const { force = false, showToast = true } = options;
-    const folderId = folderIdOverride || extractConfluenceFolderId(config.folderSource || config.folderId || '');
-    const requestSignature = `${config.url}|${config.email}|${folderId}`;
+    const detectedSource = extractConfluenceSource(config.folderSource || config.folderId || '');
+    const folderId = folderIdOverride || detectedSource.id;
+    const sourceType = detectedSource.id === folderId ? detectedSource.type : 'auto';
+    const requestSignature = `${config.url}|${config.email}|${sourceType}|${folderId}`;
 
     if (!config.url || !config.email || !config.token || !folderId) {
       if (showToast) {
         toast.error({
-          title: 'Missing Folder Configuration',
-          description: 'Please provide a valid Confluence folder URL or folder ID first.'
+          title: 'Missing Source Configuration',
+          description: 'Please provide a valid Confluence folder URL, page URL, or ID first.'
         });
       }
       return;
@@ -276,18 +497,20 @@ const Settings = () => {
     setLoadingFolderChildren(true);
 
     try {
-      console.log('📁 Loading Confluence folder children...', {
+      console.log('📁 Loading Confluence direct children...', {
         folderId,
+        sourceType,
         url: config.url,
         email: config.email,
         hasToken: !!config.token
       });
       const confluenceService = new ConfluenceService(config);
-      const result = await confluenceService.getFolderChildren(folderId);
+      const result = await confluenceService.getFolderChildren(folderId, sourceType);
 
       if (result.success) {
         const items = result.data.items || [];
         setFolderChildren(items);
+        setParentSourceMode('folder');
         setConfluenceConfig(prev => ({
           ...prev,
           folderId,
@@ -335,6 +558,8 @@ const Settings = () => {
 
         if (detectedConfluenceFolderId && folderChildren.length === 0 && !loadingFolderChildren) {
           loadFolderChildren(confluenceConfig, detectedConfluenceFolderId, { showToast: false });
+        } else if (!detectedConfluenceFolderId && confluenceConfig.spaceKey && spacePages.length === 0 && !loadingSpacePages) {
+          loadSpacePages(confluenceConfig, { showToast: false });
         }
       }
   }, [
@@ -344,7 +569,9 @@ const Settings = () => {
     detectedConfluenceFolderId,
     folderChildren.length,
     loadingFolderChildren,
-    loadingSpaces
+    loadingSpacePages,
+    loadingSpaces,
+    spacePages.length
   ]);
 
   const handleSlackConfigChange = (field, value) => {
@@ -432,7 +659,7 @@ const Settings = () => {
       if (spacesResult.success) {
         const spaces = spacesResult.data.spaces || [];
         console.log('📋 Loaded spaces:', spaces.length, spaces);
-        setConfluenceSpaces(spaces);
+        setConfluenceSpaces(mergeSpacesWithDefaults(spaces));
         if (showToast) {
           toast.success({
             title: 'Spaces Loaded',
@@ -441,7 +668,7 @@ const Settings = () => {
         }
       } else {
         console.error('❌ Failed to load spaces:', spacesResult.error);
-        setConfluenceSpaces([]);
+        setConfluenceSpaces(DEFAULT_CONFLUENCE_SPACES);
         if (showToast) {
           toast.error({
             title: 'Failed to Load Spaces',
@@ -451,7 +678,7 @@ const Settings = () => {
       }
     } catch (error) {
       console.warn('Failed to load spaces:', error);
-      setConfluenceSpaces([]);
+      setConfluenceSpaces(DEFAULT_CONFLUENCE_SPACES);
       if (showToast) {
         toast.error({
           title: 'Spaces Load Error',
@@ -491,7 +718,7 @@ const Settings = () => {
         // Handle spaces
         if (spacesResult.success) {
           const spaces = spacesResult.data.spaces || [];
-          setConfluenceSpaces(spaces);
+          setConfluenceSpaces(mergeSpacesWithDefaults(spaces));
           if (extractConfluenceFolderId(confluenceConfig.folderSource || confluenceConfig.folderId || '')) {
             loadFolderChildren(confluenceConfig, detectedConfluenceFolderId, { force: true, showToast: false });
           }
@@ -500,7 +727,7 @@ const Settings = () => {
             description: `Connected to ${confluenceConfig.url} and loaded ${spaces.length} spaces`
           });
         } else {
-          setConfluenceSpaces([]);
+          setConfluenceSpaces(DEFAULT_CONFLUENCE_SPACES);
           toast.success({
             title: 'Confluence Connection Successful',
             description: `Connected but could not load spaces: ${spacesResult.error}`
@@ -849,27 +1076,53 @@ const Settings = () => {
                 </div>
 
                 <div className="space-y-2">
-                  <Label htmlFor="confluence-space">Space Key *</Label>
+                  <Label htmlFor="confluence-space">Space Keys *</Label>
+                  <div className="flex flex-wrap gap-2">
+                    {(confluenceConfig.spaceKeys || ['EV', 'Marketplac']).map((key) => {
+                      const matched = confluenceSpaces.find(s => s.key === key);
+                      const isSelected = confluenceConfig.spaceKey === key;
+                      const canRemove = (confluenceConfig.spaceKeys || []).length > 1;
+
+                      return (
+                        <div key={key} className="inline-flex items-center">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant={isSelected ? 'default' : 'outline'}
+                            className={canRemove ? 'rounded-r-none pr-2' : ''}
+                            onClick={() => handleConfluenceConfigChange('spaceKey', key)}
+                          >
+                            {key}{matched?.name ? ` - ${matched.name}` : ''}
+                          </Button>
+                          {canRemove && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant={isSelected ? 'default' : 'outline'}
+                              className="rounded-l-none border-l-0 px-1.5"
+                              title={`Remove ${key}`}
+                              onClick={() => removeConfluenceSpaceKey(key)}
+                            >
+                              <X className="h-3 w-3" />
+                            </Button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
                   <div className="flex gap-2">
                     <Combobox
                       options={confluenceSpaces.map(space => ({
                         value: space.key,
-                        label: `${space.name} (${space.key})`,
-                        description: space.description || 'No description'
+                        label: `${space.name || space.key} (${space.key})`,
+                        description: space.description || (space.id ? `ID: ${space.id}` : 'No description')
                       }))}
                       value={confluenceConfig.spaceKey}
                       onValueChange={(value) => handleConfluenceConfigChange('spaceKey', value)}
-                      placeholder={
-                        connectionStatus.confluence !== 'success' 
-                          ? "Test connection first to load spaces"
-                          : confluenceSpaces.length === 0
-                          ? "No spaces found"
-                          : "Select Confluence space"
-                      }
+                      placeholder="Add or select Confluence space"
                       searchPlaceholder="Search spaces..."
                       emptyText="No spaces found"
                       loading={loadingSpaces}
-                      disabled={connectionStatus.confluence !== 'success'}
                       className="flex-1"
                     />
                     <Button
@@ -882,7 +1135,7 @@ const Settings = () => {
                     </Button>
                   </div>
                   <p className="text-xs text-muted-foreground">
-                    {confluenceSpaces.length > 0 ? `${confluenceSpaces.length} spaces available` : 'Test connection to load spaces'}
+                    Active: {confluenceConfig.spaceKey ? `${confluenceConfig.spaceKey}${confluenceSpaces.find(s => s.key === confluenceConfig.spaceKey)?.name ? ` (${confluenceSpaces.find(s => s.key === confluenceConfig.spaceKey).name})` : ''}` : 'None'} • Each space remembers its own Folder & Parent Page • {confluenceSpaces.length > 0 ? `${confluenceSpaces.length} spaces available` : 'Default spaces ready'}
                   </p>
                 </div>
 
@@ -928,11 +1181,11 @@ const Settings = () => {
                 </div>
 
                 <div className="space-y-2 md:col-span-2">
-                  <Label htmlFor="confluence-folder">Folder URL / Folder ID</Label>
+                  <Label htmlFor="confluence-folder">Parent Source URL / ID (Folder or Page)</Label>
                   <div className="flex gap-2">
                     <Input
                       id="confluence-folder"
-                      placeholder="https://everfit.atlassian.net/wiki/spaces/EV/folder/3499130912"
+                      placeholder="https://everfit.atlassian.net/wiki/spaces/Marketplac/pages/3513843714/Release+Report+2026"
                       value={confluenceConfig.folderSource}
                       onChange={(e) => handleConfluenceConfigChange('folderSource', e.target.value)}
                     />
@@ -946,24 +1199,44 @@ const Settings = () => {
                     </Button>
                   </div>
                   <p className="text-xs text-muted-foreground">
-                    Paste a Confluence folder URL or folder ID to load direct child items. Detected Folder ID: {detectedConfluenceFolderId || 'None'}
+                    Paste a Confluence folder URL (<code>.../folder/ID</code>), page URL (<code>.../pages/ID</code>), or raw ID to load direct child items (e.g. Jan, Feb, ..., Dec). Detected: {detectedConfluenceFolderId ? `${extractConfluenceSource(confluenceConfig.folderSource || confluenceConfig.folderId || '').type} (${detectedConfluenceFolderId})` : 'None'}
                   </p>
                 </div>
 
                 <div className="space-y-2 md:col-span-2">
-                  <Label htmlFor="confluence-parent">Parent Page ID</Label>
+                  <div className="flex items-center justify-between">
+                    <Label htmlFor="confluence-parent">
+                      Parent Page ID ({parentSourceMode === 'folder' && folderChildren.length > 0 ? `Folder items: ${folderChildren.length}` : `Space pages: ${spacePages.length}`})
+                    </Label>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => loadSpacePages(confluenceConfig, { force: true })}
+                      disabled={!confluenceConfig.url || !confluenceConfig.email || !confluenceConfig.token || !confluenceConfig.spaceKey || loadingSpacePages}
+                    >
+                      {loadingSpacePages ? <RefreshCw className="h-4 w-4 animate-spin mr-1" /> : <RefreshCw className="h-4 w-4 mr-1" />}
+                      Load Space Pages
+                    </Button>
+                  </div>
                   <Combobox
-                    options={folderChildren.map(item => ({
+                    options={(parentSourceMode === 'folder' && folderChildren.length > 0 ? folderChildren : spacePages).map(item => ({
                       value: item.id,
                       label: `${item.id} — ${item.title} — ${item.type}`,
-                      description: `Status: ${item.status || 'unknown'}`
+                      description: item.parentId
+                        ? `Parent ID: ${item.parentId} • Status: ${item.status || 'unknown'}`
+                        : `Status: ${item.status || 'unknown'}`
                     }))}
                     value={confluenceConfig.parentPageId}
                     onValueChange={(value) => handleConfluenceConfigChange('parentPageId', value)}
-                    placeholder={folderChildren.length > 0 ? 'Select direct child item' : 'Load folder items first or enter manually below'}
-                    searchPlaceholder="Search folder items..."
-                    emptyText="No direct child items found"
-                    loading={loadingFolderChildren}
+                    placeholder={
+                      (parentSourceMode === 'folder' && folderChildren.length > 0) || spacePages.length > 0
+                        ? 'Select parent page or folder'
+                        : 'Click "Load Space Pages" or load folder items above, or enter manually below'
+                    }
+                    searchPlaceholder="Search pages or folder items..."
+                    emptyText="No pages or folder items found"
+                    loading={loadingFolderChildren || loadingSpacePages}
                     inline
                   />
                   <Input
@@ -973,7 +1246,7 @@ const Settings = () => {
                     onChange={(e) => handleConfluenceConfigChange('parentPageId', e.target.value)}
                   />
                   <p className="text-xs text-muted-foreground">
-                    Dropdown format: `id — title — type`. You can still paste a Parent Page ID manually if needed.
+                    Dropdown format: `id — title — type`. Switch between spaces above to load each space's own pages/folder & Parent Page ID.
                   </p>
                 </div>
               </div>

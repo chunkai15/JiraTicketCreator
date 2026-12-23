@@ -109,7 +109,7 @@ export class ConfluenceService {
     }
   }
 
-  async getFolderChildren(folderId) {
+  async getFolderChildren(folderId, sourceType = 'auto') {
     try {
       const response = await axios.post(
         `${API_BASE_URL}/confluence/get-folder-children`,
@@ -117,7 +117,8 @@ export class ConfluenceService {
           url: this.config.url,
           email: this.config.email,
           token: this.config.token,
-          folderId
+          folderId,
+          sourceType
         },
         {
           timeout: 15000
@@ -141,8 +142,42 @@ export class ConfluenceService {
     }
   }
 
+  async getSpacePages(spaceKey, spaceId = null, limit = 100) {
+    try {
+      const response = await axios.post(
+        `${API_BASE_URL}/confluence/get-space-pages`,
+        {
+          url: this.config.url,
+          email: this.config.email,
+          token: this.config.token,
+          spaceKey,
+          spaceId,
+          limit
+        },
+        {
+          timeout: 15000
+        }
+      );
+
+      return {
+        success: true,
+        data: response.data
+      };
+    } catch (error) {
+      console.error('Failed to get space pages:', error);
+
+      return {
+        success: false,
+        error: error.response?.data?.error || error.message || 'Failed to fetch space pages',
+        data: {
+          items: []
+        }
+      };
+    }
+  }
+
   // Create main release page
-  async createPage(spaceKey, parentId, title, content) {
+  async createPage(spaceKey, parentId, title, content, representation = 'storage') {
     try {
       const response = await axios.post(
         `${API_BASE_URL}/confluence/create-page`,
@@ -153,7 +188,8 @@ export class ConfluenceService {
           spaceKey: spaceKey,
           parentId: parentId,
           title: title,
-          content: content
+          content: content,
+          representation: representation
         },
         {
           timeout: 30000
@@ -263,12 +299,13 @@ export class ConfluenceService {
         day: 'numeric' 
       }) : 'TBD';
       const mainPageTitle = `${releaseName} Release - ${releaseDateText}`;
-      const mainPageContent = ConfluenceService.generateMainPageContent(releaseName, releaseDateText, jql, fieldMetadata);
+      const siteUrl = (this.config.url || '').replace(/\/wiki\/?$/, '');
+      const mainPageADF = ConfluenceService.generateMainPageADF(releaseName, jql, siteUrl);
       
-      console.log('📄 Creating main page:', mainPageTitle);
+      console.log('📄 Creating main page with Jira Work Item macro (ADF):', mainPageTitle);
       
       // Step 4: Create main release page
-      const mainPageResult = await this.createPage(spaceKey, parentPageId, mainPageTitle, mainPageContent);
+      const mainPageResult = await this.createPage(spaceKey, parentPageId, mainPageTitle, mainPageADF, 'atlas_doc_format');
       
       if (!mainPageResult.success) {
         console.error('❌ Failed to create main page:', mainPageResult.error);
@@ -396,6 +433,76 @@ export class ConfluenceService {
     return macroXml;
   }
 
+  static generateMainPageADF(releaseName, jql, siteUrl) {
+    const cleanSiteUrl = (siteUrl || '').replace(/\/$/, '');
+    const issuesUrl = `${cleanSiteUrl}/issues/?jql=${encodeURIComponent(jql)}`;
+
+    return {
+      version: 1,
+      type: 'doc',
+      content: [
+        {
+          type: 'heading',
+          attrs: { level: 2 },
+          content: [{ type: 'text', text: 'Overview' }]
+        },
+        {
+          type: 'paragraph',
+          content: [
+            {
+              type: 'text',
+              text: `This release page contains all issues and tasks related to the ${releaseName} release.`,
+              marks: [{ type: 'em' }]
+            }
+          ]
+        },
+        {
+          type: 'heading',
+          attrs: { level: 2 },
+          content: [{ type: 'text', text: 'Issues in this Release' }]
+        },
+        {
+          type: 'blockCard',
+          attrs: {
+            url: issuesUrl,
+            datasource: {
+              id: 'd8b75300-dfda-4519-b6cd-e49abbd50401',
+              parameters: {
+                cloudId: '__CLOUD_ID__',
+                jql: jql
+              },
+              views: [
+                {
+                  type: 'table',
+                  properties: {
+                    columns: [
+                      { key: 'key' },
+                      { key: 'summary' },
+                      { key: 'type' },
+                      { key: 'updated' },
+                      { key: 'reporter' },
+                      { key: 'assignee' },
+                      { key: 'customfield_10131' },
+                      { key: 'status' },
+                      { key: 'customfield_10202' }
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        },
+        {
+          type: 'paragraph',
+          content: [
+            { type: 'text', text: 'Note: ', marks: [{ type: 'strong' }] },
+            { type: 'text', text: 'Click the refresh icon on the Jira Work Items table to update results.' }
+          ]
+        }
+      ]
+    };
+  }
+
   // Generate main release page content
   // UPDATED: Now accepts field metadata for proper column name resolution
   static generateMainPageContent(releaseName, releaseDateText, jql, fieldMetadata = null) {
@@ -486,6 +593,7 @@ ${getCell(smType === 'checkbox' ? 'checkbox' : 'text', smType === 'checkbox' ? '
       content += createRow("13", "The QA team confirm with the Manager to approve the release request", "checkbox", "empty", "empty", "");
       content += createRow("14", "Compare code on the Staging branch with the Release branch before releasing to Production", "empty", "empty", "checkbox", "");
       content += createRow("15", "Prepare the Production environment", "empty", "empty", "checkbox", "");
+      content += createRow("15.1", "Run security scan on the release code", "empty", "empty", "checkbox", "");
       content += createRow("16", "Merge the code from release branch back to master branch", "empty", "empty", "checkbox", "");
       content += createRow("17", "Release the build to the Production", "empty", "empty", "checkbox", "");
       content += createRow("18", "Release the build on Jira", "checkbox", "empty", "empty", "");
@@ -512,8 +620,9 @@ ${getCell(smType === 'checkbox' ? 'checkbox' : 'text', smType === 'checkbox' ? '
       content += createRow("13", "The QA team confirm with the Manager to approve the release request", "checkbox", "empty", "empty", "");
       content += createRow("14", "Compare code on the Staging branch with the Release branch before releasing to Production", "empty", "empty", "checkbox", "");
       content += createRow("15", "Prepare the Production environment", "empty", "empty", "checkbox", "");
-      content += createRow("15.1", "Ask Dev for any additional configurations before processing release", "checkbox", "empty", "empty", "");
-      content += createRow("15.2", "Prepare configuration for Kong Production and notify QA of any additional configurations", "empty", "empty", "checkbox", "");
+      content += createRow("15.1", "Run security scan on the release code", "empty", "empty", "checkbox", "");
+      content += createRow("15.2", "Ask Dev for any additional configurations before processing release", "checkbox", "empty", "empty", "");
+      content += createRow("15.3", "Prepare configuration for Kong Production and notify QA of any additional configurations", "empty", "empty", "checkbox", "");
       content += createRow("16", "Merge the code from release branch back to master branch", "empty", "empty", "checkbox", "");
       content += createRow("17", "Release to the Production", "empty", "empty", "checkbox", "");
       content += createRow("18", "Release the build on Jira", "checkbox", "empty", "empty", "");

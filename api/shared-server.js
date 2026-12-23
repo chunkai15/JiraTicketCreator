@@ -220,6 +220,7 @@ function createTableContent(releaseName) {
       createOptimizedRow("13", "The QA team confirm with the Manager to approve the release request", "checkbox", "empty", "empty", ""),
       createOptimizedRow("14", "Compare code on the Staging branch with the Release branch before releasing to Production", "empty", "empty", "checkbox", ""),
       createOptimizedRow("15", "Prepare the Production environment", "empty", "empty", "checkbox", ""),
+      createOptimizedRow("15.1", "Run security scan on the release code", "empty", "empty", "checkbox", ""),
       createOptimizedRow("16", "Merge the code from release branch back to master branch", "empty", "empty", "checkbox", ""),
       createOptimizedRow("17", "Release the build to the Production", "empty", "empty", "checkbox", ""),
       createOptimizedRow("18", "Release the build on Jira", "checkbox", "empty", "empty", ""),
@@ -250,8 +251,9 @@ function createTableContent(releaseName) {
       createOptimizedRow("13", "The QA team confirm with the Manager to approve the release request", "checkbox", "empty", "empty", ""),
       createOptimizedRow("14", "Compare code on the Staging branch with the Release branch before releasing to Production", "empty", "empty", "checkbox", ""),
       createOptimizedRow("15", "Prepare the Production environment", "empty", "empty", "checkbox", ""),
-      createOptimizedRow("15.1", "Ask Dev for any additional configurations before processing release", "checkbox", "empty", "empty", ""),
-      createOptimizedRow("15.2", "Prepare configuration for Kong Production and notify QA of any additional configurations", "empty", "empty", "checkbox", ""),
+      createOptimizedRow("15.1", "Run security scan on the release code", "empty", "empty", "checkbox", ""),
+      createOptimizedRow("15.2", "Ask Dev for any additional configurations before processing release", "checkbox", "empty", "empty", ""),
+      createOptimizedRow("15.3", "Prepare configuration for Kong Production and notify QA of any additional configurations", "empty", "empty", "checkbox", ""),
       createOptimizedRow("16", "Merge the code from release branch back to master branch", "empty", "empty", "checkbox", ""),
       createOptimizedRow("17", "Release to the Production", "empty", "empty", "checkbox", ""),
       createOptimizedRow("18", "Release the build on Jira", "checkbox", "empty", "empty", ""),
@@ -943,6 +945,7 @@ app.post('/api/jira/get-project', async (req, res) => {
     });
   }
 });
+
 
 app.post('/api/jira/create-ticket', async (req, res) => {
   try {
@@ -2047,6 +2050,7 @@ app.post('/api/jira/get-releases', async (req, res) => {
   }
 });
 
+
 // Get release details with JQL
 app.post('/api/jira/get-release-details', async (req, res) => {
   try {
@@ -2217,6 +2221,7 @@ app.post('/api/jira/get-release-details', async (req, res) => {
   }
 });
 
+
 // ===== CONFLUENCE API ENDPOINTS =====
 
 // Test Confluence connection
@@ -2351,17 +2356,20 @@ app.post('/api/confluence/get-spaces', async (req, res) => {
 
     if (baseURL.endsWith('/wiki')) {
       endpoints.push(
-        `${baseURL}/rest/api/space`           // If URL already has /wiki
+        `${baseURL}/api/v2/spaces`,           // Confluence Cloud REST API v2
+        `${baseURL}/rest/api/space`           // Fallback for Confluence Server/DC
       );
     } else {
       endpoints.push(
-        `${baseURL}/wiki/rest/api/space`      // Add /wiki path for Confluence Cloud
+        `${baseURL}/wiki/api/v2/spaces`,      // Confluence Cloud REST API v2
+        `${baseURL}/wiki/rest/api/space`      // Fallback for Confluence Server/DC
       );
     }
 
     // Implement proper pagination to get ALL spaces
     let allSpaces = [];
     let start = 0;
+    let cursor = null;
     const batchSize = 100;  // Reasonable batch size
     let hasMore = true;
     let successfulEndpoint = null;
@@ -2371,8 +2379,11 @@ app.post('/api/confluence/get-spaces', async (req, res) => {
     for (const endpoint of endpoints) {
       try {
         console.log(`Testing spaces endpoint: ${endpoint}`);
+        const isV2Endpoint = endpoint.includes('/api/v2/');
         const testResponse = await axios.get(endpoint, {
-          params: { limit: 1, expand: 'description' },
+          params: isV2Endpoint
+            ? { limit: 1, 'description-format': 'plain' }
+            : { limit: 1, expand: 'description' },
           auth,
           timeout: 15000,
           headers: { 'Accept': 'application/json' }
@@ -2397,17 +2408,31 @@ app.post('/api/confluence/get-spaces', async (req, res) => {
       throw lastError;
     }
 
+    const isV2 = successfulEndpoint.includes('/api/v2/');
+
     // Fetch all spaces using proper pagination
     console.log(`🔄 Fetching ALL spaces with pagination from: ${successfulEndpoint}`);
     while (hasMore) {
       try {
-        console.log(`📄 Fetching batch: start=${start}, limit=${batchSize}`);
+        console.log(
+          isV2
+            ? `📄 Fetching batch: cursor=${cursor || 'initial'}, limit=${batchSize}`
+            : `📄 Fetching batch: start=${start}, limit=${batchSize}`
+        );
+        const params = isV2
+          ? {
+              limit: batchSize,
+              'description-format': 'plain',
+              ...(cursor ? { cursor } : {})
+            }
+          : {
+              start: start,
+              limit: batchSize,
+              expand: 'description'
+            };
+
         const batchResponse = await axios.get(successfulEndpoint, {
-          params: {
-            start: start,
-            limit: batchSize,
-            expand: 'description'
-          },
+          params,
           auth,
           timeout: 15000,
           headers: {
@@ -2421,12 +2446,27 @@ app.post('/api/confluence/get-spaces', async (req, res) => {
 
           console.log(`✅ Batch loaded: ${batchSpaces.length} spaces (total so far: ${allSpaces.length})`);
 
-          // Check if we have more data
-          hasMore = batchSpaces.length === batchSize; // If we got less than requested, we're done
-          start += batchSpaces.length;
+          if (isV2) {
+            const nextLink = batchResponse.data?._links?.next;
+            if (nextLink && batchSpaces.length > 0) {
+              const nextUrl = new URL(nextLink, baseURL);
+              const nextCursor = nextUrl.searchParams.get('cursor');
+              if (nextCursor && nextCursor !== cursor) {
+                cursor = nextCursor;
+              } else {
+                hasMore = false;
+              }
+            } else {
+              hasMore = false;
+            }
+          } else {
+            // Check if we have more data
+            hasMore = batchSpaces.length === batchSize; // If we got less than requested, we're done
+            start += batchSpaces.length;
+          }
 
           // Safety break to prevent infinite loops
-          if (start > 1000) {
+          if (allSpaces.length >= 1000) {
             console.log('⚠️ Safety break: reached 1000 spaces limit');
             break;
           }
@@ -2434,7 +2474,7 @@ app.post('/api/confluence/get-spaces', async (req, res) => {
           hasMore = false;
         }
       } catch (error) {
-        console.log(`❌ Failed to fetch batch at start=${start}: ${error.message}`);
+        console.log(`❌ Failed to fetch batch at ${isV2 ? `cursor=${cursor}` : `start=${start}`}: ${error.message}`);
         hasMore = false;
       }
     }
@@ -2461,13 +2501,21 @@ app.post('/api/confluence/get-spaces', async (req, res) => {
       dataKeys: response.data ? Object.keys(response.data) : []
     });
 
+    const formatSpaceDescription = (desc) => {
+      if (!desc) return '';
+      if (typeof desc === 'string') return desc;
+      if (typeof desc.plain === 'string') return desc.plain;
+      if (typeof desc.plain?.value === 'string') return desc.plain.value;
+      return '';
+    };
+
     let spaces = [];
     if (response.data?.results && Array.isArray(response.data.results)) {
       spaces = response.data.results.map(space => ({
         id: space.id,
         key: space.key,
         name: space.name,
-        description: space.description?.plain || '',
+        description: formatSpaceDescription(space.description),
         type: space.type
       }));
 
@@ -2486,7 +2534,7 @@ app.post('/api/confluence/get-spaces', async (req, res) => {
         id: space.id,
         key: space.key,
         name: space.name,
-        description: space.description?.plain || '',
+        description: formatSpaceDescription(space.description),
         type: space.type
       }));
     } else {
@@ -2520,6 +2568,12 @@ app.post('/api/confluence/get-spaces', async (req, res) => {
   }
 });
 
+
+function getConfluenceWikiBase(url) {
+  const baseURL = url.replace(/\/$/, '');
+  return baseURL.endsWith('/wiki') ? baseURL : `${baseURL}/wiki`;
+}
+
 // Get page info by ID
 app.post('/api/confluence/get-page-info', async (req, res) => {
   try {
@@ -2532,7 +2586,7 @@ app.post('/api/confluence/get-page-info', async (req, res) => {
       });
     }
 
-    const baseURL = url.replace(/\/$/, '');
+    const wikiBase = getConfluenceWikiBase(url);
     const auth = {
       username: email,
       password: token
@@ -2540,34 +2594,78 @@ app.post('/api/confluence/get-page-info', async (req, res) => {
 
     console.log(`Getting page info for ID: ${pageId}`);
 
-    const response = await axios.get(
-      `${baseURL}/rest/api/content/${pageId}`,
-      {
-        params: {
-          expand: 'space,ancestors'
-        },
-        auth,
-        timeout: 10000,
-        headers: {
-          'Accept': 'application/json'
+    let pageInfo;
+    try {
+      const v2Response = await axios.get(
+        `${wikiBase}/api/v2/pages/${pageId}`,
+        {
+          auth,
+          timeout: 10000,
+          headers: { 'Accept': 'application/json' }
+        }
+      );
+
+      const page = v2Response.data;
+      let spaceInfo = { id: page.spaceId, key: null, name: null };
+
+      if (page.spaceId) {
+        try {
+          const spaceResponse = await axios.get(
+            `${wikiBase}/api/v2/spaces/${page.spaceId}`,
+            {
+              auth,
+              timeout: 10000,
+              headers: { 'Accept': 'application/json' }
+            }
+          );
+          spaceInfo = {
+            id: spaceResponse.data.id,
+            key: spaceResponse.data.key,
+            name: spaceResponse.data.name
+          };
+        } catch (spaceError) {
+          console.log(`Could not fetch space info for spaceId ${page.spaceId}: ${spaceError.message}`);
         }
       }
-    );
 
-    const page = response.data;
+      pageInfo = {
+        id: page.id,
+        title: page.title,
+        type: 'page',
+        space: spaceInfo
+      };
+    } catch (v2Error) {
+      const v2Status = v2Error.response?.status;
+      if (v2Status !== 404 && v2Status !== 410) {
+        throw v2Error;
+      }
 
-    res.json({
-      success: true,
-      page: {
+      const v1Response = await axios.get(
+        `${wikiBase}/rest/api/content/${pageId}`,
+        {
+          params: { expand: 'space,ancestors' },
+          auth,
+          timeout: 10000,
+          headers: { 'Accept': 'application/json' }
+        }
+      );
+
+      const page = v1Response.data;
+      pageInfo = {
         id: page.id,
         title: page.title,
         type: page.type,
         space: {
-          id: page.space.id,
-          key: page.space.key,
-          name: page.space.name
+          id: page.space?.id,
+          key: page.space?.key,
+          name: page.space?.name
         }
-      }
+      };
+    }
+
+    res.json({
+      success: true,
+      page: pageInfo
     });
 
   } catch (error) {
@@ -2596,9 +2694,10 @@ app.post('/api/confluence/get-page-info', async (req, res) => {
   }
 });
 
+
 app.post('/api/confluence/get-folder-children', async (req, res) => {
   try {
-    const { url, email, token, folderId } = req.body;
+    const { url, email, token, folderId, sourceType = 'auto' } = req.body;
 
     if (!url || !email || !token || !folderId) {
       return res.status(400).json({
@@ -2607,28 +2706,46 @@ app.post('/api/confluence/get-folder-children', async (req, res) => {
       });
     }
 
-    const baseURL = url.replace(/\/$/, '');
+    const wikiBase = getConfluenceWikiBase(url);
     const auth = {
       username: email,
       password: token
     };
 
-    const folderEndpoint = baseURL.endsWith('/wiki')
-      ? `${baseURL}/api/v2/folders/${folderId}/direct-children`
-      : `${baseURL}/wiki/api/v2/folders/${folderId}/direct-children`;
+    const endpoints = sourceType === 'page'
+      ? [`${wikiBase}/api/v2/pages/${folderId}/direct-children`]
+      : sourceType === 'folder'
+        ? [`${wikiBase}/api/v2/folders/${folderId}/direct-children`]
+        : [
+            `${wikiBase}/api/v2/folders/${folderId}/direct-children`,
+            `${wikiBase}/api/v2/pages/${folderId}/direct-children`
+          ];
 
-    console.log(`📁 Fetching direct children for Confluence folder: ${folderId}`);
+    console.log(`📁 Fetching direct children for Confluence ${sourceType}: ${folderId}`);
 
-    const response = await axios.get(folderEndpoint, {
-      params: {
-        limit: 100
-      },
-      auth,
-      timeout: 15000,
-      headers: {
-        'Accept': 'application/json'
+    let response;
+    let lastError;
+    for (const endpoint of endpoints) {
+      try {
+        response = await axios.get(endpoint, {
+          params: { limit: 100 },
+          auth,
+          timeout: 15000,
+          headers: { 'Accept': 'application/json' }
+        });
+        break;
+      } catch (err) {
+        lastError = err;
+        if (err.response?.status === 404 && endpoints.length > 1) {
+          continue;
+        }
+        throw err;
       }
-    });
+    }
+
+    if (!response) {
+      throw lastError;
+    }
 
     const items = Array.isArray(response.data?.results)
       ? response.data.results.map((item) => ({
@@ -2674,10 +2791,247 @@ app.post('/api/confluence/get-folder-children', async (req, res) => {
   }
 });
 
+
+app.post('/api/confluence/get-space-pages', async (req, res) => {
+  try {
+    const { url, email, token, spaceKey, spaceId, limit = 100 } = req.body;
+
+    if (!url || !email || !token || (!spaceKey && !spaceId)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Missing required fields: url, email, token, and spaceKey or spaceId'
+      });
+    }
+
+    const wikiBase = getConfluenceWikiBase(url);
+    const auth = { username: email, password: token };
+    const headers = { 'Accept': 'application/json' };
+    const pageLimit = Math.min(Math.max(Number(limit) || 100, 1), 250);
+
+    let items = [];
+    let resolvedSpaceId = spaceId ? String(spaceId) : null;
+
+    try {
+      if (!resolvedSpaceId && spaceKey) {
+        const spaceRes = await axios.get(`${wikiBase}/api/v2/spaces`, {
+          params: { keys: spaceKey, limit: 1 },
+          auth,
+          timeout: 15000,
+          headers
+        });
+        resolvedSpaceId = spaceRes.data?.results?.[0]?.id ? String(spaceRes.data.results[0].id) : null;
+      }
+
+      if (!resolvedSpaceId) {
+        return res.status(404).json({
+          success: false,
+          error: `Space not found for key: ${spaceKey}`
+        });
+      }
+
+      console.log(`📄 Fetching pages for Confluence space: ${spaceKey || resolvedSpaceId} (ID: ${resolvedSpaceId})`);
+
+      const pagesRes = await axios.get(`${wikiBase}/api/v2/spaces/${resolvedSpaceId}/pages`, {
+        params: {
+          status: 'current',
+          limit: pageLimit,
+          sort: '-modified-date'
+        },
+        auth,
+        timeout: 15000,
+        headers
+      });
+
+      items = Array.isArray(pagesRes.data?.results)
+        ? pagesRes.data.results.map((page) => ({
+            id: String(page.id),
+            title: page.title,
+            type: 'page',
+            status: page.status,
+            parentId: page.parentId ? String(page.parentId) : null
+          }))
+        : [];
+    } catch (v2Error) {
+      const status = v2Error.response?.status;
+      if ((status !== 404 && status !== 410) || !spaceKey) {
+        throw v2Error;
+      }
+
+      const v1Res = await axios.get(`${wikiBase}/rest/api/space/${encodeURIComponent(spaceKey)}/content/page`, {
+        params: { limit: pageLimit },
+        auth,
+        timeout: 15000,
+        headers
+      });
+
+      items = Array.isArray(v1Res.data?.results)
+        ? v1Res.data.results.map((page) => ({
+            id: String(page.id),
+            title: page.title,
+            type: page.type || 'page',
+            status: page.status || 'current',
+            parentId: null
+          }))
+        : [];
+    }
+
+    res.json({
+      success: true,
+      spaceKey: spaceKey || null,
+      spaceId: resolvedSpaceId,
+      items
+    });
+  } catch (error) {
+    console.error('Failed to fetch Confluence space pages:', error.message);
+
+    let errorMessage = 'Failed to fetch Confluence space pages';
+    if (error.response) {
+      const status = error.response.status;
+      switch (status) {
+        case 404:
+          errorMessage = 'Space not found. Please check your Space Key.';
+          break;
+        case 403:
+          errorMessage = 'No permission to access pages in this space.';
+          break;
+        case 401:
+          errorMessage = 'Authentication failed. Please check your Confluence credentials.';
+          break;
+        default:
+          errorMessage = `API error (${status}): ${error.response.data?.message || error.message}`;
+      }
+    }
+
+    res.status(error.response?.status || 500).json({
+      success: false,
+      error: errorMessage
+    });
+  }
+});
+
+async function createConfluencePageWithFallback({ url, email, token, spaceKey, parentId, title, representation, value }) {
+  const baseURL = url.replace(/\/$/, '');
+  const wikiBase = getConfluenceWikiBase(url);
+  const auth = { username: email, password: token };
+  const headers = {
+    'Accept': 'application/json',
+    'Content-Type': 'application/json',
+    'X-Atlassian-Token': 'no-check'
+  };
+
+  let createdPage;
+  try {
+    const spaceRes = await axios.get(`${wikiBase}/api/v2/spaces`, {
+      params: { keys: spaceKey, limit: 1 },
+      auth,
+      timeout: 15000,
+      headers: { 'Accept': 'application/json' }
+    });
+
+    const spaceId = spaceRes.data?.results?.[0]?.id;
+    if (!spaceId) {
+      const err = new Error(`Confluence space not found for key: ${spaceKey}`);
+      err.response = { status: 404, data: { message: err.message } };
+      throw err;
+    }
+
+    const v2Payload = {
+      spaceId: String(spaceId),
+      status: 'current',
+      title,
+      ...(parentId ? { parentId: String(parentId) } : {}),
+      body: {
+        representation,
+        value
+      }
+    };
+
+    const v2Endpoint = `${wikiBase}/api/v2/pages`;
+    console.log(`Trying v2 page creation endpoint: ${v2Endpoint}`);
+    const v2Res = await axios.post(v2Endpoint, v2Payload, { auth, timeout: 30000, headers });
+    console.log(`✅ Page creation successful with v2 endpoint: ${v2Endpoint}`);
+    createdPage = v2Res.data;
+  } catch (v2Error) {
+    const status = v2Error.response?.status;
+    if (status !== 404 && status !== 410) {
+      throw v2Error;
+    }
+
+    const v1Payload = {
+      type: 'page',
+      title,
+      space: { key: spaceKey },
+      ...(parentId ? { ancestors: [{ id: parentId }] } : {}),
+      body: {
+        [representation]: {
+          value,
+          representation
+        }
+      }
+    };
+
+    const v1Endpoint = `${wikiBase}/rest/api/content`;
+    console.log(`Falling back to v1 page creation endpoint: ${v1Endpoint}`);
+    const v1Res = await axios.post(v1Endpoint, v1Payload, { auth, timeout: 30000, headers });
+    console.log(`✅ Page creation successful with v1 endpoint: ${v1Endpoint}`);
+    createdPage = v1Res.data;
+  }
+
+  const linkBase = createdPage._links?.base || wikiBase;
+  const pageUrl = createdPage._links?.webui
+    ? `${createdPage._links.base ? createdPage._links.base : baseURL}${createdPage._links.webui}`
+    : `${linkBase}/spaces/${spaceKey}/pages/${createdPage.id}`;
+
+  const shortUrl = createdPage._links?.tinyui
+    ? `${createdPage._links.base ? createdPage._links.base : baseURL}${createdPage._links.tinyui}`
+    : `${linkBase}/x/${createdPage.id}`;
+
+  return { createdPage, pageUrl, shortUrl };
+}
+
+function formatConfluencePageCreationError(error, title, itemLabel = 'page') {
+  let errorMessage = `Failed to create ${itemLabel}`;
+
+  if (error.response) {
+    const status = error.response.status;
+    const data = error.response.data;
+
+    switch (status) {
+      case 400:
+        if (data?.message?.toLowerCase().includes('page with this title already exists') ||
+          data?.message?.toLowerCase().includes('title already exists') ||
+          data?.message?.toLowerCase().includes('duplicate title') ||
+          data?.errors?.title?.includes('already exists')) {
+          errorMessage = `A ${itemLabel} with the title "${title}" already exists in this space. Please use a different title or check if the page was already created.`;
+        } else {
+          errorMessage = `Bad request: ${data?.message || 'Invalid data provided'}`;
+        }
+        break;
+      case 401:
+        errorMessage = `Authentication failed during ${itemLabel} creation.`;
+        break;
+      case 403:
+        if (data?.message?.includes('not permitted to use Confluence')) {
+          errorMessage = 'User account does not have Confluence access. Please ensure your account has a Confluence license and proper permissions.';
+        } else {
+          errorMessage = 'Permission denied. You may not have permission to create pages in this space.';
+        }
+        break;
+      case 404:
+        errorMessage = 'API endpoint or space not found. Please verify your Confluence URL and space key.';
+        break;
+      default:
+        errorMessage = `${itemLabel === 'sub-page' ? 'Sub-page' : 'Page'} creation error (${status}): ${data?.message || error.message}`;
+    }
+  }
+
+  return errorMessage;
+}
+
 // Create Confluence page
 app.post('/api/confluence/create-page', async (req, res) => {
   try {
-    const { url, email, token, spaceKey, parentId, title, content } = req.body;
+    const { url, email, token, spaceKey, parentId, title, content, representation = 'storage' } = req.body;
 
     if (!spaceKey || !title || !content) {
       return res.status(400).json({
@@ -2686,104 +3040,29 @@ app.post('/api/confluence/create-page', async (req, res) => {
       });
     }
 
-    const baseURL = url.replace(/\/$/, '');
-    const auth = {
-      username: email,
-      password: token
-    };
-
-    console.log(`Creating Confluence page: ${title} in space: ${spaceKey}`);
-
-    const pageData = {
-      type: 'page',
-      title: title,
-      space: {
-        key: spaceKey
-      },
-      body: {
-        storage: {
-          value: content,
-          representation: 'storage'
-        }
+    let pageValue = typeof content === 'string' ? content : JSON.stringify(content);
+    if (representation === 'atlas_doc_format' && pageValue.includes('__CLOUD_ID__')) {
+      const siteOrigin = new URL(url).origin;
+      const tenantRes = await axios.get(`${siteOrigin}/_edge/tenant_info`, { timeout: 5000 });
+      const cloudId = tenantRes.data?.cloudId;
+      if (!cloudId) {
+        throw new Error(`Could not resolve Atlassian cloudId from ${siteOrigin}/_edge/tenant_info`);
       }
-    };
-    console.log(`Base URL: ${baseURL}`);
-    console.log(`Auth: ${email} / ${token.substring(0, 10)}...`);
-    console.log(`Page data:`, JSON.stringify(pageData, null, 2));
-
-    // Add parent if provided
-    if (parentId) {
-      pageData.ancestors = [{ id: parentId }];
+      pageValue = pageValue.replace(/__CLOUD_ID__/g, cloudId);
     }
 
-    // Smart endpoint construction based on whether URL already contains /wiki
-    let response;
-    const endpoints = [];
+    console.log(`Creating Confluence page: ${title} in space: ${spaceKey} (${representation})`);
 
-    if (baseURL.endsWith('/wiki')) {
-      // URL already has /wiki, use the correct endpoint
-      endpoints.push(
-        `${baseURL}/rest/api/content`              // This is the correct endpoint for Confluence Cloud
-      );
-    } else {
-      // URL doesn't have /wiki, add it
-      endpoints.push(
-        `${baseURL}/wiki/rest/api/content`         // Add /wiki path for Confluence Cloud
-      );
-    }
-
-    let lastError;
-    for (const endpoint of endpoints) {
-      try {
-        console.log(`Trying page creation endpoint: ${endpoint}`);
-        response = await axios.post(endpoint, pageData, {
-          auth,
-          timeout: 30000,
-          headers: {
-            'Accept': 'application/json',
-            'Content-Type': 'application/json',
-            'X-Atlassian-Token': 'no-check'
-          }
-        });
-        console.log(`✅ Page creation successful with endpoint: ${endpoint}`);
-        break;
-      } catch (error) {
-        console.log(`❌ Failed page creation endpoint ${endpoint}: ${error.response?.status || error.message}`);
-        if (error.response?.data) {
-          console.log(`   Error details:`, error.response.data);
-        }
-        lastError = error;
-        continue;
-      }
-    }
-
-    if (!response) {
-      throw lastError;
-    }
-
-    const createdPage = response.data;
-
-    // Use proper Confluence URL formats
-    let pageUrl;
-    let shortUrl;
-
-    // Try to get the URL from the API response first
-    if (createdPage._links && createdPage._links.webui) {
-      pageUrl = `${baseURL}${createdPage._links.webui}`;
-    } else if (createdPage._links && createdPage._links.base) {
-      pageUrl = `${createdPage._links.base}${createdPage._links.webui || `/wiki/spaces/${spaceKey}/pages/${createdPage.id}`}`;
-    } else {
-      // Fallback to standard Confluence Cloud format
-      pageUrl = `${baseURL}/wiki/spaces/${spaceKey}/pages/${createdPage.id}`;
-    }
-
-    // Generate short URL format (tinyui)
-    if (createdPage._links && createdPage._links.tinyui) {
-      shortUrl = `${baseURL}${createdPage._links.tinyui}`;
-    } else {
-      // Generate short URL manually for Confluence Cloud
-      shortUrl = `${baseURL}/wiki/x/${createdPage.id}`;
-    }
+    const { createdPage, pageUrl, shortUrl } = await createConfluencePageWithFallback({
+      url,
+      email,
+      token,
+      spaceKey,
+      parentId,
+      title,
+      representation,
+      value: pageValue
+    });
 
     console.log(`Successfully created page: ${createdPage.title} (ID: ${createdPage.id})`);
     console.log(`Page URL: ${pageUrl}`);
@@ -2802,46 +3081,9 @@ app.post('/api/confluence/create-page', async (req, res) => {
 
   } catch (error) {
     console.error('Failed to create Confluence page:', error.message);
-
-    let errorMessage = 'Failed to create page';
-
-    if (error.response) {
-      const status = error.response.status;
-      const data = error.response.data;
-
-      switch (status) {
-        case 400:
-          // Check if error is due to duplicate title
-          if (data?.message?.toLowerCase().includes('page with this title already exists') ||
-            data?.message?.toLowerCase().includes('title already exists') ||
-            data?.message?.toLowerCase().includes('duplicate title') ||
-            data?.errors?.title?.includes('already exists')) {
-            errorMessage = `A page with the title "${title}" already exists in this space. Please use a different title or check if the page was already created.`;
-          } else {
-            errorMessage = `Bad request: ${data.message || 'Invalid data provided'}`;
-          }
-          break;
-        case 401:
-          errorMessage = 'Authentication failed during page creation.';
-          break;
-        case 403:
-          if (data?.message?.includes('not permitted to use Confluence')) {
-            errorMessage = 'User account does not have Confluence access. Please ensure your account has a Confluence license and proper permissions.';
-          } else {
-            errorMessage = 'Permission denied. You may not have permission to create pages in this space.';
-          }
-          break;
-        case 404:
-          errorMessage = 'API endpoint not found. This might be due to incorrect Confluence URL or API path. Please verify your Confluence URL is correct.';
-          break;
-        default:
-          errorMessage = `Page creation error (${status}): ${data.message || error.message}`;
-      }
-    }
-
     res.status(error.response?.status || 500).json({
       success: false,
-      error: errorMessage
+      error: formatConfluencePageCreationError(error, req.body?.title, 'page')
     });
   }
 });
@@ -2861,99 +3103,20 @@ app.post('/api/confluence/create-subpage', async (req, res) => {
     // Generate complete checklist content with all 22 steps using ADF format
     const adfContent = generateCompleteChecklistADF(releaseName || title);
 
-    const baseURL = url.replace(/\/$/, '');
-    const auth = {
-      username: email,
-      password: token
-    };
-
     console.log(`Creating Confluence sub-page: ${title} under parent: ${parentId}`);
     console.log(`Release name parameter: ${releaseName}`);
     console.log(`ADF Content first 200 chars:`, JSON.stringify(adfContent).substring(0, 200));
 
-    const pageData = {
-      type: 'page',
-      title: title,
-      space: {
-        key: spaceKey
-      },
-      ancestors: [{ id: parentId }],
-      body: {
-        atlas_doc_format: {
-          value: JSON.stringify(adfContent),
-          representation: 'atlas_doc_format'
-        }
-      }
-    };
-
-    // Smart endpoint construction based on whether URL already contains /wiki
-    let response;
-    const endpoints = [];
-
-    if (baseURL.endsWith('/wiki')) {
-      // URL already has /wiki, use the correct endpoint
-      endpoints.push(
-        `${baseURL}/rest/api/content`              // This is the correct endpoint for Confluence Cloud
-      );
-    } else {
-      // URL doesn't have /wiki, add it
-      endpoints.push(
-        `${baseURL}/wiki/rest/api/content`         // Add /wiki path for Confluence Cloud
-      );
-    }
-
-    let lastError;
-    for (const endpoint of endpoints) {
-      try {
-        console.log(`Trying sub-page creation endpoint: ${endpoint}`);
-        response = await axios.post(endpoint, pageData, {
-          auth,
-          timeout: 30000,
-          headers: {
-            'Accept': 'application/json',
-            'Content-Type': 'application/json',
-            'X-Atlassian-Token': 'no-check'
-          }
-        });
-        console.log(`✅ Sub-page creation successful with endpoint: ${endpoint}`);
-        break;
-      } catch (error) {
-        console.log(`❌ Failed sub-page creation endpoint ${endpoint}: ${error.response?.status || error.message}`);
-        if (error.response?.data) {
-          console.log(`   Error details:`, error.response.data);
-        }
-        lastError = error;
-        continue;
-      }
-    }
-
-    if (!response) {
-      throw lastError;
-    }
-
-    const createdPage = response.data;
-
-    // Use proper Confluence URL formats
-    let pageUrl;
-    let shortUrl;
-
-    // Try to get the URL from the API response first
-    if (createdPage._links && createdPage._links.webui) {
-      pageUrl = `${baseURL}${createdPage._links.webui}`;
-    } else if (createdPage._links && createdPage._links.base) {
-      pageUrl = `${createdPage._links.base}${createdPage._links.webui || `/wiki/spaces/${spaceKey}/pages/${createdPage.id}`}`;
-    } else {
-      // Fallback to standard Confluence Cloud format
-      pageUrl = `${baseURL}/wiki/spaces/${spaceKey}/pages/${createdPage.id}`;
-    }
-
-    // Generate short URL format (tinyui)
-    if (createdPage._links && createdPage._links.tinyui) {
-      shortUrl = `${baseURL}${createdPage._links.tinyui}`;
-    } else {
-      // Generate short URL manually for Confluence Cloud
-      shortUrl = `${baseURL}/wiki/x/${createdPage.id}`;
-    }
+    const { createdPage, pageUrl, shortUrl } = await createConfluencePageWithFallback({
+      url,
+      email,
+      token,
+      spaceKey,
+      parentId,
+      title,
+      representation: 'atlas_doc_format',
+      value: JSON.stringify(adfContent)
+    });
 
     console.log(`Successfully created sub-page: ${createdPage.title} (ID: ${createdPage.id})`);
     console.log(`Sub-page URL: ${pageUrl}`);
@@ -2973,46 +3136,9 @@ app.post('/api/confluence/create-subpage', async (req, res) => {
 
   } catch (error) {
     console.error('Failed to create Confluence sub-page:', error.message);
-
-    let errorMessage = 'Failed to create sub-page';
-
-    if (error.response) {
-      const status = error.response.status;
-      const data = error.response.data;
-
-      switch (status) {
-        case 400:
-          // Check if error is due to duplicate title
-          if (data?.message?.toLowerCase().includes('page with this title already exists') ||
-            data?.message?.toLowerCase().includes('title already exists') ||
-            data?.message?.toLowerCase().includes('duplicate title') ||
-            data?.errors?.title?.includes('already exists')) {
-            errorMessage = `A sub-page with the title "${title}" already exists under this parent page. Please use a different title or check if the page was already created.`;
-          } else {
-            errorMessage = `Bad request: ${data.message || 'Invalid data provided'}`;
-          }
-          break;
-        case 401:
-          errorMessage = 'Authentication failed during sub-page creation.';
-          break;
-        case 403:
-          if (data?.message?.includes('not permitted to use Confluence')) {
-            errorMessage = 'User account does not have Confluence access. Please ensure your account has a Confluence license and proper permissions.';
-          } else {
-            errorMessage = 'Permission denied. You may not have permission to create pages in this space.';
-          }
-          break;
-        case 404:
-          errorMessage = 'API endpoint not found. This might be due to incorrect Confluence URL or API path. Please verify your Confluence URL is correct.';
-          break;
-        default:
-          errorMessage = `Sub-page creation error (${status}): ${data.message || error.message}`;
-      }
-    }
-
     res.status(error.response?.status || 500).json({
       success: false,
-      error: errorMessage
+      error: formatConfluencePageCreationError(error, req.body?.title, 'sub-page')
     });
   }
 });
@@ -3086,6 +3212,7 @@ app.post('/api/slack/send-notification', async (req, res) => {
     });
   }
 });
+
 
 // Send enhanced Slack notification with interactive components
 app.post('/api/slack/send-enhanced-notification', async (req, res) => {
@@ -3167,6 +3294,7 @@ app.post('/api/slack/send-enhanced-notification', async (req, res) => {
     });
   }
 });
+
 
 // Handle Slack Events API (app mentions, messages, etc.)
 app.post('/api/slack/events', async (req, res) => {
@@ -4245,6 +4373,7 @@ app.post('/api/slack/send-to-thread', async (req, res) => {
   }
 });
 
+
 // Get Jira field metadata (including custom fields)
 app.post('/api/jira/get-field-metadata', async (req, res) => {
   try {
@@ -4328,6 +4457,7 @@ app.post('/api/jira/get-field-metadata', async (req, res) => {
     });
   }
 });
+
 
 // Get issue status breakdown for a release
 app.post('/api/jira/get-issue-status-breakdown', async (req, res) => {

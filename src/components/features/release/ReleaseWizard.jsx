@@ -84,7 +84,7 @@ export function ReleaseWizard() {
     url: '',
     email: '',
     token: '',
-    spaceKey: 'Marketplace',
+    spaceKey: 'EV',
     parentPageId: ''
   });
   

@@ -167,6 +167,26 @@ const ConfigService = {
   // Save Confluence configuration
   saveConfluenceConfig(config) {
     try {
+      const activeSpaceKey = config.spaceKey || '';
+      const rawSpaceKeys = Array.isArray(config.spaceKeys) ? config.spaceKeys : [];
+      const spaceKeys = Array.from(
+        new Set(
+          [...rawSpaceKeys, ...(activeSpaceKey ? [activeSpaceKey] : [])]
+            .map(key => String(key || '').trim())
+            .filter(Boolean)
+        )
+      );
+
+      const spaceConfigs = { ...(config.spaceConfigs || {}) };
+      if (activeSpaceKey) {
+        spaceConfigs[activeSpaceKey] = {
+          ...(spaceConfigs[activeSpaceKey] || {}),
+          folderSource: config.folderSource || '',
+          folderId: config.folderId || '',
+          parentPageId: config.parentPageId || ''
+        };
+      }
+
       const configToSave = {
         ...config,
         // Encrypt sensitive fields
@@ -174,13 +194,15 @@ const ConfigService = {
         email: config.email ? this.encrypt(config.email) : '',
         // Keep non-sensitive fields as plain text
         url: config.url || '',
-        spaceKey: config.spaceKey || '',
+        spaceKey: activeSpaceKey,
+        spaceKeys,
+        spaceConfigs,
         folderSource: config.folderSource || '',
         folderId: config.folderId || '',
         parentPageId: config.parentPageId || '',
         // Add metadata
         savedAt: new Date().toISOString(),
-        version: '1.0'
+        version: '1.1'
       };
 
       localStorage.setItem('confluence-config', JSON.stringify(configToSave));
@@ -201,6 +223,28 @@ const ConfigService = {
       }
 
       const config = JSON.parse(savedConfig);
+      const activeSpaceKey = config.spaceKey || 'EV';
+      const rawSpaceKeys = Array.isArray(config.spaceKeys) && config.spaceKeys.length > 0
+        ? config.spaceKeys
+        : ['EV', 'Marketplac'];
+      const spaceKeys = Array.from(
+        new Set(
+          [...rawSpaceKeys, ...(activeSpaceKey ? [activeSpaceKey] : [])]
+            .map(key => String(key || '').trim())
+            .filter(Boolean)
+        )
+      );
+
+      const spaceConfigs = { ...(config.spaceConfigs || {}) };
+      if (activeSpaceKey && !spaceConfigs[activeSpaceKey]) {
+        spaceConfigs[activeSpaceKey] = {
+          folderSource: config.folderSource || '',
+          folderId: config.folderId || '',
+          parentPageId: config.parentPageId || ''
+        };
+      }
+
+      const activeSpaceConfig = spaceConfigs[activeSpaceKey] || {};
       
       // Decrypt sensitive fields
       return {
@@ -208,10 +252,12 @@ const ConfigService = {
         token: config.token ? this.decrypt(config.token) : '',
         email: config.email ? this.decrypt(config.email) : '',
         url: config.url || '',
-        spaceKey: config.spaceKey || '',
-        folderSource: config.folderSource || '',
-        folderId: config.folderId || '',
-        parentPageId: config.parentPageId || ''
+        spaceKey: activeSpaceKey,
+        spaceKeys,
+        spaceConfigs,
+        folderSource: activeSpaceConfig.folderSource ?? config.folderSource ?? '',
+        folderId: activeSpaceConfig.folderId ?? config.folderId ?? '',
+        parentPageId: activeSpaceConfig.parentPageId ?? config.parentPageId ?? ''
       };
     } catch (error) {
       console.error('Failed to load Confluence configuration:', error);
